@@ -37,6 +37,7 @@ var consentDB ConsentDatabase
 type PendingGDPRRequest struct {
 	UserID          string        `json:"user_id"`
 	RequestStatusID mastodon.ID   `json:"request_status_id"`
+	SourceStatusID  mastodon.ID   `json:"source_status_id,omitempty"`
 	Timestamp       time.Time     `json:"timestamp"`
 }
 
@@ -166,11 +167,12 @@ func savePendingGDPRRequests() error {
 }
 
 // AddPendingGDPRRequest adds a pending GDPR consent request for a user
-func AddPendingGDPRRequest(userID string, requestStatusID mastodon.ID) {
+func AddPendingGDPRRequest(userID string, requestStatusID mastodon.ID, sourceStatusID mastodon.ID) {
 	pendingGDPRMutex.Lock()
 	pendingGDPRRequests[userID] = PendingGDPRRequest{
 		UserID:          userID,
 		RequestStatusID: requestStatusID,
+		SourceStatusID:  sourceStatusID,
 		Timestamp:       time.Now(),
 	}
 	pendingGDPRMutex.Unlock()
@@ -280,7 +282,7 @@ func RequestGDPRConsent(c *mastodon.Client, userID string, username string, lang
 	}
 
 	// Track this pending request (for PixelFed and other platforms that don't use reply threading)
-	AddPendingGDPRRequest(userID, status.ID)
+	AddPendingGDPRRequest(userID, status.ID, replyToID)
 
 	log.Printf("Sent GDPR consent request to %s", username)
 	return status.ID, nil
@@ -331,6 +333,7 @@ func handleReplyBasedConsent(c *mastodon.Client, status *mastodon.Status, userID
 
 	// Check for affirmative response
 	if checkAndRecordConsent(c, status, userID) {
+		processPendingConsentRequest(c, userID)
 		// Remove from pending requests if present
 		RemovePendingGDPRRequest(userID)
 		return true
@@ -350,6 +353,7 @@ func handleNonReplyConsent(c *mastodon.Client, status *mastodon.Status, userID s
 
 	// User has a pending request - check for affirmative response
 	if checkAndRecordConsent(c, status, userID) {
+		processPendingConsentRequest(c, userID)
 		// Remove the pending request
 		RemovePendingGDPRRequest(userID)
 		log.Printf("Accepted GDPR consent from %s via non-reply DM (PixelFed flow)", status.Account.Acct)
@@ -357,6 +361,25 @@ func handleNonReplyConsent(c *mastodon.Client, status *mastodon.Status, userID s
 	}
 
 	return false
+}
+
+func processPendingConsentRequest(c *mastodon.Client, userID string) {
+	pendingRequest := GetPendingGDPRRequest(userID)
+	if pendingRequest == nil || pendingRequest.SourceStatusID == "" {
+		return
+	}
+
+	originalStatus, err := c.GetStatus(ctx, pendingRequest.SourceStatusID)
+	if err != nil {
+		log.Printf("Error fetching pending source status %s: %v", pendingRequest.SourceStatusID, err)
+		return
+	}
+
+	if originalStatus == nil || len(originalStatus.MediaAttachments) == 0 {
+		return
+	}
+
+	generateAndPostAltText(c, originalStatus, pendingRequest.SourceStatusID)
 }
 
 // checkAndRecordConsent checks for affirmative response and records consent if found
