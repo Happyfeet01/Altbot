@@ -38,8 +38,8 @@ import (
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 
-	genai "google.golang.org/genai"
 	openai "github.com/sashabaranov/go-openai"
+	genai "google.golang.org/genai"
 
 	"github.com/mattn/go-mastodon"
 	"github.com/nfnt/resize"
@@ -90,9 +90,9 @@ type Config struct {
 		DangerousContentThreshold string  `toml:"dangerous_content_threshold"`
 	} `toml:"gemini"`
 	Openai struct {
-		BaseURL                   string  `toml:"base_url"`
-		Model                     string  `toml:"model"`
-		APIKey                    string  `toml:"api_key"`
+		BaseURL string `toml:"base_url"`
+		Model   string `toml:"model"`
+		APIKey  string `toml:"api_key"`
 	} `toml:"openai"`
 	Localization struct {
 		DefaultLanguage string `toml:"default_language"`
@@ -622,22 +622,22 @@ func openaiSetup(apiKey string) error {
 		return nil
 	}
 
-    // Create OpenAI compatible client configuration
-    openaiConfig := openai.DefaultConfig(config.Openai.APIKey)
+	// Create OpenAI compatible client configuration
+	openaiConfig := openai.DefaultConfig(config.Openai.APIKey)
 
-    if config.Openai.BaseURL != "" {
-        openaiConfig.BaseURL = config.Openai.BaseURL
-    } else {
-		openaiConfig.BaseURL  = "https://api.openai.com/v1"
+	if config.Openai.BaseURL != "" {
+		openaiConfig.BaseURL = config.Openai.BaseURL
+	} else {
+		openaiConfig.BaseURL = "https://api.openai.com/v1"
 	}
 
-    if config.Openai.Model != "" {
-        openaiModel = config.Openai.Model
-    } else {
+	if config.Openai.Model != "" {
+		openaiModel = config.Openai.Model
+	} else {
 		openaiModel = "gpt-4o-mini"
 	}
 
-    // Create client
+	// Create client
 	if openaiClient == nil {
 		openaiClient = openai.NewClientWithConfig(openaiConfig)
 	}
@@ -883,7 +883,18 @@ func handleUpdate(c *mastodon.Client, status *mastodon.Status) {
 					}
 					return
 				}
-				generateAndPostAltText(c, status, status.ID)
+				if config.AltTextReminders.Enabled && status.Visibility != "direct" {
+					if shouldSendReminder(userID) {
+						log.Printf("Reminding user %s about missing alt-text in post %s before generating fallback alt-text...", userID, status.ID)
+						notifyUserOfMissingAltText(c, status, status.Account.Acct)
+						metricsManager.logAltTextReminderSent(userID)
+						queuePostForAltTextCheck(status, userID, status.ID)
+					} else {
+						generateAndPostAltText(c, status, status.ID)
+					}
+				} else {
+					generateAndPostAltText(c, status, status.ID)
+				}
 				break
 			} else {
 				LogEventWithUsername("human_written_alt_text", status.Account.Acct)
@@ -1080,10 +1091,6 @@ func generateAndPostAltText(c *mastodon.Client, status *mastodon.Status, replyTo
 			if err != nil {
 				log.Printf("What the fuck happened here....")
 			}
-		}
-
-		if config.AltTextReminders.Enabled && visibility != "direct" && HasUserConsent(string(replyPost.Account.ID)) {
-			queuePostForAltTextCheck(status, string(replyPost.Account.ID))
 		}
 
 		if reply != nil {
@@ -2014,11 +2021,15 @@ func fetchLatestVersion() string {
 
 type AltTextCheck struct {
 	PostID    mastodon.ID
+	ReplyToID mastodon.ID
 	UserID    string
 	Timestamp time.Time
 }
 
-var altTextChecks = make(map[mastodon.ID]AltTextCheck)
+var (
+	altTextChecks   = make(map[mastodon.ID]AltTextCheck)
+	altTextChecksMu sync.Mutex
+)
 
 type AltTextReminderTracker struct {
 	LastReminded map[string]time.Time
@@ -2043,9 +2054,13 @@ func shouldSendReminder(userID string) bool {
 	return false
 }
 
-func queuePostForAltTextCheck(post *mastodon.Status, userID string) {
+func queuePostForAltTextCheck(post *mastodon.Status, userID string, replyToID mastodon.ID) {
+	altTextChecksMu.Lock()
+	defer altTextChecksMu.Unlock()
+
 	altTextChecks[post.ID] = AltTextCheck{
 		PostID:    post.ID,
+		ReplyToID: replyToID,
 		UserID:    userID,
 		Timestamp: time.Now(),
 	}
@@ -2055,39 +2070,38 @@ func checkAltTextPeriodically(c *mastodon.Client, interval time.Duration, checkT
 	for {
 		time.Sleep(interval)
 		now := time.Now()
+		var dueChecks []AltTextCheck
 
+		altTextChecksMu.Lock()
 		for postID, check := range altTextChecks {
-			// Check if time has passed
 			if now.Sub(check.Timestamp) >= checkTime {
-				// Fetch post details
-				post, err := c.GetStatus(ctx, check.PostID)
-				if err != nil {
-					log.Printf("Error fetching post %s during alt-text check. Deleting from queue: %v", check.PostID, err)
-					delete(altTextChecks, postID)
-					continue
-				}
-
-				// Check if the post still lacks alt-text
-				missingAltText := false
-				for _, media := range post.MediaAttachments {
-					if media.Description == "" {
-						missingAltText = true
-						break
-					}
-				}
-
-				if missingAltText {
-					log.Printf("Notifying user %s about missing alt-text in post %s...", check.UserID, check.PostID)
-					metricsManager.logMissingAltText(string(check.UserID))
-					if shouldSendReminder(check.UserID) {
-						username := post.Account.Acct
-						notifyUserOfMissingAltText(c, post, username)
-						metricsManager.logAltTextReminderSent(string(check.UserID))
-					}
-				}
-
-				// Remove check entry after processing
+				dueChecks = append(dueChecks, check)
 				delete(altTextChecks, postID)
+			}
+		}
+		altTextChecksMu.Unlock()
+
+		for _, check := range dueChecks {
+			// Fetch post details
+			post, err := c.GetStatus(ctx, check.PostID)
+			if err != nil {
+				log.Printf("Error fetching post %s during alt-text check. Deleting from queue: %v", check.PostID, err)
+				continue
+			}
+
+			// Check if the post still lacks alt-text
+			missingAltText := false
+			for _, media := range post.MediaAttachments {
+				if media.Description == "" {
+					missingAltText = true
+					break
+				}
+			}
+
+			if missingAltText {
+				log.Printf("Generating alt-text for post %s after reminder window elapsed...", check.PostID)
+				metricsManager.logMissingAltText(string(check.UserID))
+				generateAndPostAltText(c, post, check.ReplyToID)
 			}
 		}
 	}
@@ -2303,8 +2317,8 @@ func updateBotProfile(client *mastodon.Client, config Config) error {
 				})
 			} else if config.LLM.Provider == "openai" {
 				fields = append(fields, mastodon.Field{
-				    Name:  "Model",
-				    Value: openaiModel,
+					Name:  "Model",
+					Value: openaiModel,
 				})
 			}
 
